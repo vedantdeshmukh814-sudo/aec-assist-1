@@ -1896,7 +1896,7 @@
     function escapeHtml(t) {
       const d = document.createElement('div');
       d.innerText = t;
-      return d.innerHTML;
+    return d.innerHTML;
     }
 
     function scrollToBottom() {
@@ -1912,7 +1912,14 @@
       textarea.focus();
     }
 
-  const WORKER_URL = "https://aec-assist-api.vedantdeshmukh814.workers.dev";
+    async function handleSend() {
+      const userText = textarea.value.trim();
+      if (!userText || busy) return;
+
+      textarea.value = '';
+      textarea.style.height = 'auto';
+      await sendUserPrompt(userText);
+    }
 
     async function sendUserPrompt(userText) {
       if (busy) return;
@@ -1928,47 +1935,247 @@
       const slot = createAssistantMessageSlot();
       const rankedResults = bm25Retrieve(userText, 6);
       const topChunks = rankedResults.map(r => r.chunk);
-      const contextText = topChunks
-        .map((c, idx) => `[Source ${idx + 1}: ${c.page_title} - ${c.section} (${c.url})]\n${c.text}`)
-        .join('\n\n');
+      const contextText = topChunks.map((c, idx) => `[Source ${idx + 1}: ${c.page_title} - ${c.section} (${c.url})]\n${c.text}`).join('\n\n');
 
-      let backendSuccess = false;
-      let errorMessage = '';
+      if (llm.provider !== 'builtin' && llm.apiKey) {
+        let externalSuccess = false;
+        let errorMessage = '';
 
-      try {
-        const res = await fetch(`${WORKER_URL}/api/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: [{ role: 'user', content: userText }],
-            context: contextText
-          })
-        });
+        try {
+          if (llm.provider === 'groq') {
+            const apiKey = llm.apiKey.trim();
+            let modelCandidates = [];
 
-        const data = await res.json().catch(() => null);
+            if (llm.model && llm.model !== 'auto' && !/llama-3\.1-8b/i.test(llm.model)) {
+              modelCandidates.push(llm.model);
+            }
 
-        if (res.ok && data?.reply) {
-          slot.typing.classList.add('hidden');
-          slot.content.classList.remove('hidden');
-          slot.content.innerHTML = formatMarkdown(data.reply);
-          renderSources(
-            slot.sources,
-            topChunks.map(c => ({ title: `${c.page_title} (${c.section})`, url: c.url }))
-          );
-          messages.push({ role: 'assistant', content: data.reply });
-          backendSuccess = true;
-          finishGeneration();
-          return;
-        } else {
-          errorMessage = data?.reply || data?.error || `Server returned ${res.status}`;
+            const liveModels = await getAvailableGroqModels(apiKey);
+            for (const lm of liveModels) {
+              if (!modelCandidates.includes(lm)) {
+                modelCandidates.push(lm);
+              }
+            }
+
+            if (modelCandidates.length === 0) {
+              modelCandidates = ['llama-3.3-70b-versatile', 'llama3-70b-8192', 'llama3-8b-8192'];
+            }
+
+            for (const modelId of modelCandidates) {
+              try {
+                const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${apiKey}`
+                  },
+                  body: JSON.stringify({
+                    model: modelId,
+                    messages: [
+                      {
+                        role: 'system',
+                        content: `You are AEC Assist, the official AI assistant for Anuradha Engineering College (www.aecc.ac.in).
+
+Answer strictly and factually based on this official college website context:
+${contextText}
+
+Format with clear headers and bullet points. Quote exact names, designations, phone numbers, and emails.`
+                      },
+                      { role: 'user', content: userText }
+                    ],
+                    temperature: 0.2
+                  })
+                });
+
+                if (res.ok) {
+                  const data = await res.json();
+                  const genText = data.choices?.[0]?.message?.content;
+                  if (genText) {
+                    slot.typing.classList.add('hidden');
+                    slot.content.classList.remove('hidden');
+                    slot.content.innerHTML = formatMarkdown(genText);
+                    renderSources(slot.sources, topChunks.map(c => ({ title: `${c.page_title} (${c.section})`, url: c.url })));
+                    messages.push({ role: 'assistant', content: genText });
+                    externalSuccess = true;
+                    llm.model = modelId;
+                    saveLlmSettings(llm);
+                    updateFooterProvider();
+                    finishGeneration();
+                    return;
+                  }
+                } else {
+                  const errJson = await res.json().catch(() => null);
+                  errorMessage = errJson?.error?.message || `Groq API returned ${res.status}: ${res.statusText}`;
+                  if (res.status === 401) break;
+                }
+              } catch (fetchErr) {
+                errorMessage = `Groq network error: ${fetchErr.message || fetchErr}`;
+                break;
+              }
+            }
+          } else if (llm.provider === 'gemini') {
+            const apiKey = llm.apiKey.trim();
+            // Fast model queue: prioritize fastest Gemini 2.0 Flash without redundant round-trips
+            let candidateModels = [];
+
+            if (llm.model && llm.model !== 'auto' && !/1\.5-pro|2\.5-flash|3\.8-flash/i.test(llm.model)) {
+              candidateModels.push(llm.model.replace(/^models\//, ''));
+            } else {
+              candidateModels.push('gemini-2.0-flash', 'gemini-1.5-flash');
+            }
+
+            for (let i = 0; i < candidateModels.length; i++) {
+              let modelName = candidateModels[i];
+              // Use real-time SSE streaming for instant first-token display
+              const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+              
+              const promptInstruction = `You are AEC Assist, the official AI assistant for Anuradha Engineering College (www.aecc.ac.in).
+
+OFFICIAL WEBSITE CONTEXT:
+${contextText}
+
+QUESTION: ${userText}
+
+STRICT RULE:
+Answer solely based on the official college context provided. Quote exact faculty names, designations, phone numbers, and emails.`;
+
+              let body = {
+                contents: [{
+                  role: 'user',
+                  parts: [{ text: promptInstruction }]
+                }]
+              };
+
+              try {
+                let res = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(body)
+                });
+
+                if (res.ok && res.body) {
+                  slot.typing.classList.add('hidden');
+                  slot.content.classList.remove('hidden');
+
+                  const reader = res.body.getReader();
+                  const decoder = new TextDecoder();
+                  let accumulated = '';
+                  let buffer = '';
+
+                  while (true) {
+                    if (stopSignal) {
+                      reader.cancel();
+                      break;
+                    }
+                    const { done, value } = await reader.read();
+                    if (done) break;
+
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                      const trimmed = line.trim();
+                      if (!trimmed.startsWith('data:')) continue;
+                      const jsonStr = trimmed.slice(5).trim();
+                      if (!jsonStr || jsonStr === '[DONE]') continue;
+
+                      try {
+                        const parsed = JSON.parse(jsonStr);
+                        const chunkText = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
+                        if (chunkText) {
+                          accumulated += chunkText;
+                          slot.content.innerHTML = formatMarkdown(accumulated);
+                          scrollToBottom();
+                        }
+                      } catch (e) {}
+                    }
+                  }
+
+                  if (accumulated.trim()) {
+                    renderSources(slot.sources, topChunks.map(c => ({ title: `${c.page_title} (${c.section})`, url: c.url })));
+                    messages.push({ role: 'assistant', content: accumulated });
+                    externalSuccess = true;
+                    llm.model = modelName;
+                    saveLlmSettings(llm);
+                    updateFooterProvider();
+                    finishGeneration();
+                    return;
+                  }
+                } else {
+                  const errJson = await res.json().catch(() => null);
+                  const msg = errJson?.error?.message || `Gemini API returned ${res.status}: ${res.statusText}`;
+                  errorMessage = msg;
+
+                  // If retired model, dynamically query live models on attempt 1
+                  if (res.status === 404 && i === 0) {
+                    const live = await getLiveGeminiModels(apiKey);
+                    live.forEach(lm => {
+                      if (!candidateModels.includes(lm)) candidateModels.push(lm);
+                    });
+                  }
+                  if (res.status === 401) break;
+                }
+              } catch (netErr) {
+                errorMessage = `Browser network/CORS restriction: Direct client-side call to Google Gemini was blocked (${netErr.message || netErr})`;
+                break;
+              }
+            }
+          } else {
+            let endpoint = 'https://api.openai.com/v1/chat/completions';
+            let modelName = llm.model || 'gpt-4o-mini';
+
+            if (llm.provider === 'openrouter') {
+              endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+              modelName = llm.model || 'openai/gpt-4o-mini';
+            }
+
+            try {
+              const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': `Bearer ${llm.apiKey.trim()}`
+                },
+                body: JSON.stringify({
+                  model: modelName,
+                  messages: [
+                    { role: 'system', content: `You are AEC Assist for Anuradha Engineering College (www.aecc.ac.in). Use this official website context to answer:\n${contextText}` },
+                    { role: 'user', content: userText }
+                  ],
+                  temperature: 0.2
+                })
+              });
+
+              if (res.ok) {
+                const data = await res.json();
+                const genText = data.choices?.[0]?.message?.content;
+                if (genText) {
+                  slot.typing.classList.add('hidden');
+                  slot.content.classList.remove('hidden');
+                  slot.content.innerHTML = formatMarkdown(genText);
+                  renderSources(slot.sources, topChunks.map(c => ({ title: `${c.page_title} (${c.section})`, url: c.url })));
+                  messages.push({ role: 'assistant', content: genText });
+                  externalSuccess = true;
+                  finishGeneration();
+                  return;
+                }
+              } else {
+                const errJson = await res.json().catch(() => null);
+                errorMessage = errJson?.error?.message || `LLM API returned ${res.status}: ${res.statusText}`;
+              }
+            } catch (netErr) {
+              errorMessage = `Browser CORS Restriction: ${llm.provider.toUpperCase()} blocked direct client-side fetch from this origin (${netErr.message || netErr})`;
+            }
+          }
+        } catch (outerErr) {
+          errorMessage = outerErr.message || 'External provider connection failed';
         }
-      } catch (err) {
-        errorMessage = `Backend connection error: ${err.message || err}`;
-      }
 
-      if (!backendSuccess) {
-        slot.errorContainer.classList.remove('hidden');
-        slot.errorText.innerText = `${errorMessage} — Switched to built-in grounded RAG engine.`;
+        if (!externalSuccess) {
+          slot.errorContainer.classList.remove('hidden');
+          slot.errorText.innerText = `${errorMessage} — Switched to built-in grounded RAG engine.`;
+        }
       }
 
       setTimeout(() => {
